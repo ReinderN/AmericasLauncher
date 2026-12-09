@@ -149,4 +149,36 @@ try
     Check(File.ReadAllText(controls) == "console = series-s\n", "Clear all F10 budget entries without touching the saved console");
 }
 finally { File.Delete(controls); }
+
+var install = Directory.CreateTempSubdirectory();
+try
+{
+    var folder = install.FullName;
+    var manifest = Path.Combine(folder, "BUILD.txt");
+    var bin = Directory.CreateDirectory(Path.Combine(folder, "bin")).FullName;
+    File.WriteAllText(Path.Combine(bin, "larp.exe"), "");
+    foreach (var runtime in new[] { "dlss", "fsr", "D3D12" })
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(bin, runtime)).FullName, "runtime.dll"), "");
+
+    string[] platforms = ["Windows-Nvidia", "Windows-AMD", "Linux"];
+    Check(platforms.All(p => !LarpCityBuild.Read(folder).CanUpdate(folder, p)), "A missing BUILD.txt requires a FULL installation");
+    foreach (var (header, platform) in new[] {
+        ("LARP v1.2.3 (FULL - Windows NVIDIA (main))", "Windows-Nvidia"),
+        ("LarpCity v1.2.6-rc.2 - Windows NVIDIA (UPDATE)", "Windows-Nvidia"),
+        ("LarpCity v1.3.0-rc.1 - Windows NVIDIA (FULL)", "Windows-Nvidia"),
+        ("LarpCity v1.3.0-amd - Windows AMD (UPDATE)", "Windows-AMD"),
+        ("LarpCity v1.3.0-linux - Linux/Proton (FULL)", "Linux") })
+    {
+        File.WriteAllText(manifest, header);
+        var build = LarpCityBuild.Read(folder);
+        Check(build.Platform == platform, $"Read the installed platform from {header}");
+        Check(platforms.All(p => build.CanUpdate(folder, p) == (p == platform)), $"Only {platform} can install an UPDATE over {header}");
+    }
+    File.WriteAllText(manifest, "unversioned build\nLarpCity v1.3.0 - Windows NVIDIA");
+    Check(platforms.All(p => !LarpCityBuild.Read(folder).CanUpdate(folder, p)), "Unknown build headers require a FULL installation");
+    File.WriteAllText(manifest, "LarpCity v1.3.0-linux - Linux/Proton (FULL)");
+    File.Delete(Path.Combine(bin, "fsr", "runtime.dll"));
+    Check(!LarpCityBuild.Read(folder).CanUpdate(folder, "Linux"), "A matching platform needs the runtime files omitted from UPDATE");
+}
+finally { install.Delete(recursive: true); }
 Console.WriteLine("CNF settings checks passed.");

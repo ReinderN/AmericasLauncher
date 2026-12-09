@@ -138,6 +138,22 @@ public partial class MainWindow
     // behind after the files are deleted.
     private bool CnfInstalled => CnfFilesPresent;
 
+    private string? CnfPlatformStatus()
+    {
+        if (CnfActive != CnfRunner.Community || !CnfInstalled) return null;
+        var platform = LarpCityBuild.Read(CnfFolderPath).Platform;
+        if (string.Equals(platform, SelectedCommunityPlatform, StringComparison.OrdinalIgnoreCase)) return null;
+        var installed = platform == null ? "Installed platform unknown" : $"Installed platform: {platform}";
+        return $"{installed}. Click Install to download the {SelectedCommunityPlatform} FULL build.";
+    }
+
+    private void ClearCnfLatest()
+    {
+        _cnfLatestTag = null;
+        _cnfLatestUrl = null;
+        _cnfLatestUpdateUrl = null;
+    }
+
     private void CnfLog(string msg) => _cnfLogQueue.Enqueue(msg);
 
     private void UpdateCnfState()
@@ -169,6 +185,7 @@ public partial class MainWindow
         else if (_cnfBusy) CnfStatusText.Text = "Working...";
         else if (_cnfRunning) CnfStatusText.Text = "Running...";
         else if (!installed) CnfStatusText.Text = "Not installed yet. Click Install.";
+        else if (CnfPlatformStatus() is { } platformStatus) CnfStatusText.Text = platformStatus;
         else if (hasUpdate) CnfStatusText.Text = $"Installed: {CnfActiveTag}. Update available: {_cnfLatestTag}.";
         else if (string.IsNullOrEmpty(CnfActiveTag)) CnfStatusText.Text = "Installed (manual install).";
         else CnfStatusText.Text = $"Installed: {CnfActiveTag}" + (_cnfLatestTag == null ? "" : " (up to date).");
@@ -240,9 +257,9 @@ public partial class MainWindow
         try
         {
             if (await (CnfIsCommunity ? CommunityFetchLatestAsync() : CnfFetchLatestAsync()))
-                _cnfNote = string.IsNullOrEmpty(CnfActiveTag) ? $"Latest release: {_cnfLatestTag}. Click Install to download it."
+                _cnfNote = CnfPlatformStatus() ?? (string.IsNullOrEmpty(CnfActiveTag) ? $"Latest release: {_cnfLatestTag}. Click Install to download it."
                     : string.Equals(_cnfLatestTag, CnfActiveTag, StringComparison.OrdinalIgnoreCase) ? $"Up to date ({_cnfLatestTag})."
-                    : $"A new release is available ({CnfActiveTag} -> {_cnfLatestTag}). Click Install to update.";
+                    : $"A new release is available ({CnfActiveTag} -> {_cnfLatestTag}). Click Install to update.");
         }
         finally
         {
@@ -264,6 +281,7 @@ public partial class MainWindow
     private void SyncCnfPlatformBox()
     {
         if (CnfPlatformBox == null) return;
+        CnfPlatformBox.IsEnabled = !_cnfBusy;
         CnfPlatformBox.Visibility = CnfActive == CnfRunner.Community ? Visibility.Visible : Visibility.Collapsed;
         var target = SelectedCommunityPlatform;
         foreach (System.Windows.Controls.ComboBoxItem item in CnfPlatformBox.Items)
@@ -283,6 +301,9 @@ public partial class MainWindow
         if (string.Equals(_config.CnfCommunityPlatform, val, StringComparison.OrdinalIgnoreCase)) return;
         _config.CnfCommunityPlatform = val;
         _configService.Save(_config);
+        ClearCnfLatest();
+        _cnfNote = null;
+        UpdateCnfState();
     }
 
     private void CnfCardAmd_Click(object sender, System.Windows.Input.MouseButtonEventArgs e) => CnfSelectRunner(CnfRunner.Amd);
@@ -302,13 +323,17 @@ public partial class MainWindow
     }
 
     /// <summary>Opens the given CNF section on the CNF page (as clicking its card does), so Quick Play works in that section.</summary>
-    private void OpenCnfSection(CnfRunner runner)
+    private bool OpenCnfSection(CnfRunner runner)
     {
+        if ((_cnfBusy || _cnfRunning) && CnfActive != runner)
+        {
+            LocBox.Show("Wait until CNF has finished.", "CNF", MessageBoxButton.OK, MessageBoxImage.Information);
+            return false;
+        }
         CnfActive = runner;
         _cnfExpanded = true;
         _cnfNote = null;
-        _cnfLatestTag = null;
-        _cnfLatestUrl = null;
+        ClearCnfLatest();
         CnfDetailPanel.Visibility = Visibility.Visible;
         UpdateCnfCards();
         CnfHeaderDescription.Text = Localizer.T(runner switch
@@ -321,6 +346,7 @@ public partial class MainWindow
         LoadCnfSettings();
         UpdateCnfState();
         CnfNavButton.IsChecked = true;
+        return true;
     }
 
     private void CnfSelectRunner(CnfRunner runner)
@@ -333,9 +359,7 @@ public partial class MainWindow
         _cnfExpanded = !(_cnfExpanded && CnfActive == runner);
         CnfActive = runner;
         _cnfNote = null;
-        _cnfLatestTag = null;
-        _cnfLatestUrl = null;
-        _cnfLatestUpdateUrl = null;
+        ClearCnfLatest();
         CnfDetailPanel.Visibility = _cnfExpanded ? Visibility.Visible : Visibility.Collapsed;
         UpdateCnfCards();
         CnfHeaderDescription.Text = Localizer.T(runner switch
@@ -625,17 +649,26 @@ public partial class MainWindow
     private async void CnfInstallLast_Click(object sender, RoutedEventArgs e)
     {
         CnfInstallMenu.IsOpen = false;
+        if (_cnfBusy || _cnfRunning) return;
         if (_cnfLatestTag == null || _cnfLatestUrl == null)
         {
-            var found = CnfIsCommunity ? await CommunityFetchLatestAsync() : await CnfFetchLatestAsync();
-            if (!found) { UpdateCnfState(); return; }
+            _cnfBusy = true;
+            UpdateCnfState();
+            try
+            {
+                if (!await (CnfIsCommunity ? CommunityFetchLatestAsync() : CnfFetchLatestAsync())) return;
+            }
+            finally
+            {
+                _cnfBusy = false;
+                UpdateCnfState();
+            }
         }
-        // An installed Windows NVIDIA build of Community CNF-Larp takes the small UPDATE zip. A first install, another
-        // build, or a folder that misses the files the update does not carry, takes the FULL zip, and so does an
-        // update that failed. Install old always takes the FULL zip.
+        // UPDATE packages require a compatible installation of the selected platform.
         var tag = _cnfLatestTag!;
         var fullUrl = _cnfLatestUrl!;
-        if (CnfActive == CnfRunner.Community && _cnfLatestUpdateUrl != null && CommunityCanUpdate(CnfFolderPath))
+        if (CnfActive == CnfRunner.Community && _cnfLatestUpdateUrl != null
+            && LarpCityBuild.Read(CnfFolderPath).CanUpdate(CnfFolderPath, SelectedCommunityPlatform))
         {
             CnfLog($"Updating to {tag} with the UPDATE zip. The files it does not carry are kept.");
             if (await CnfInstallAsync(tag, _cnfLatestUpdateUrl)) return;
@@ -695,15 +728,18 @@ public partial class MainWindow
         var win = NewDialog("Install an older version", 520, 560);
         var stack = new StackPanel();
         stack.Children.Add(Txt("Only Install \"Update\" if you have a full build!", 13, "#FACC15"));
+        var installedBuild = LarpCityBuild.Read(CnfFolderPath);
+        var selectedBuildInstalled = CnfInstalled && string.Equals(installedBuild.Platform, SelectedCommunityPlatform, StringComparison.OrdinalIgnoreCase);
+        var canUpdate = CnfActive == CnfRunner.Community && installedBuild.CanUpdate(CnfFolderPath, SelectedCommunityPlatform);
         foreach (var (tag, url, pre, baseLabel) in list)
         {
-            // The installed mark goes on the Windows FULL build of the installed tag only.
             var isInstalled = string.Equals(tag, CnfActiveTag, StringComparison.OrdinalIgnoreCase)
-                              && (baseLabel == tag || baseLabel == tag + " Windows FULL");
+                              && (baseLabel == tag || (selectedBuildInstalled && baseLabel.EndsWith(" FULL", StringComparison.Ordinal)));
             var label = baseLabel + (pre ? "  (experimental)" : "") + (isInstalled ? "  (installed)" : "");
             var button = new Button
             {
                 Content = label,
+                IsEnabled = CnfActive != CnfRunner.Community || !baseLabel.EndsWith(" UPDATE", StringComparison.Ordinal) || canUpdate,
                 Style = (Style)FindResource("SecondaryButton"),
                 HorizontalContentAlignment = HorizontalAlignment.Left,
                 Padding = new Thickness(14, 8, 14, 8),
@@ -796,7 +832,6 @@ public partial class MainWindow
             }
             CnfActiveTag = tag;
             _configService.Save(_config);
-            _cnfLatestTag = tag;
             _cnfNote = null;
             installed = true;
             CnfLog($"Installed CNF {tag} into {dir}.");
